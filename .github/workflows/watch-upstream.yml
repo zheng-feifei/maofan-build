@@ -1,0 +1,23 @@
+name: Watch upstream maofan release
+
+on:
+  schedule:
+    # Every 15 minutes: trigger patched build as soon as upstream publishes a new version
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Check upstream version and trigger patched build
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/watch-upstream.sh
