@@ -1,0 +1,18 @@
+--- a/usr/share/maofan/snapshot.uc
++++ b/usr/share/maofan/snapshot.uc
+@@ -1394,13 +1394,14 @@
+ }
+ 
+ // Whole-home traffic stats: 24h hourly (today) + 7-day daily totals
++let bypass_uplink = !!wan_info.bypass;
+ let wan_days_raw = (type(daily_raw?.wan_days) == 'object') ? daily_raw.wan_days : {};
+ let home_daily = [];
+ for (let i = 0; i < length(daily_dates); i++) {
+ 	let dk = daily_dates[i];
+ 	let wd = wan_days_raw[dk];
+ 	let rx = 0, tx = 0;
+-	if (type(wd) == 'array' && length(wd) >= 2 && ((+wd[0] || 0) + (+wd[1] || 0)) > 0) {
++	if (!bypass_uplink && type(wd) == 'array' && length(wd) >= 2 && ((+wd[0] || 0) + (+wd[1] || 0)) > 0) {
+ 		rx = +wd[0] || 0;
+ 		tx = +wd[1] || 0;
+ 	} else if (type(daily_days[dk]) == 'object') {

@@ -1,0 +1,15 @@
+--- a/www/luci-static/resources/maofan/dashboard.js
++++ b/www/luci-static/resources/maofan/dashboard.js
+@@ -2815,8 +2815,10 @@
+ 
+ 		var prev = s._previous || null;
+ 		var dt = prev ? s.uptime - prev.uptime : 0;
+-		var rx = core.delta(s.counters && s.counters.rx, prev && prev.counters && prev.counters.rx, dt);
+-		var tx = core.delta(s.counters && s.counters.tx, prev && prev.counters && prev.counters.tx, dt);
++		var isBypass = !!(s.wan && s.wan.bypass);
++		// Bypass routers mirror br-lan rx/tx; use per-client directional rate instead
++		var rx = isBypass ? null : core.delta(s.counters && s.counters.rx, prev && prev.counters && prev.counters.rx, dt);
++		var tx = isBypass ? null : core.delta(s.counters && s.counters.tx, prev && prev.counters && prev.counters.tx, dt);
+ 
+ 		var pointTime = s.time;
+ 		if (rx == null && s.latest_rate && s.latest_rate.rx != null) {

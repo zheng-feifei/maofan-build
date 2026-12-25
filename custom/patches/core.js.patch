@@ -1,0 +1,13 @@
+--- a/www/luci-static/resources/maofan/core.js
++++ b/www/luci-static/resources/maofan/core.js
+@@ -61,8 +61,8 @@
+ 		status: up
+ 			? (bypass ? '旁路由 · 已联网' : (role === 'lan' ? 'LAN 已连接' : '网络正常'))
+ 			: (role === 'lan' ? 'LAN 未连接' : 'WAN 未连接'),
+-		rxNote: name + ' 实际接收速率',
+-		txNote: name + ' 实际发送速率',
++		rxNote: bypass ? '按客户端统计的下载速率' : (name + ' 实际接收速率'),
++		txNote: bypass ? '按客户端统计的上传速率' : (name + ' 实际发送速率'),
+ 		ipLabel: name + ' IPv4',
+ 		proto: bypass ? '旁路由' : (role === 'lan' ? 'LAN 接入' : null),
+ 		natTitle: bypass ? '上游 NAT' : 'NAT 类型',

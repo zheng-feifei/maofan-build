@@ -1,0 +1,133 @@
+--- a/usr/share/maofan/collector.uc
++++ b/usr/share/maofan/collector.uc
+@@ -518,7 +518,8 @@
+ 		wan_days: {},
+ 		wan_hourly_day: today_k,
+ 		wan_hourly: empty_hourly(),
+-		known_clients: {}
++		known_clients: {},
++		wan_client_mode: false
+ 	};
+ 	for (let p in [DAILY_RAM_PATH, DAILY_FLASH_PATH]) {
+ 		let raw = fs.readfile(p);
+@@ -536,6 +537,8 @@
+ 				state.wan_hourly = parsed.wan_hourly;
+ 			if (type(parsed.known_clients) == 'object')
+ 				state.known_clients = parsed.known_clients;
++			if (parsed.wan_client_mode === true)
++				state.wan_client_mode = true;
+ 			return state;
+ 		} catch (e) {}
+ 	}
+@@ -548,6 +551,8 @@
+ let wan_hourly_day = daily_init.wan_hourly_day;
+ let wan_hourly = daily_init.wan_hourly;
+ let known_clients = daily_init.known_clients;
++let wan_client_mode = daily_init.wan_client_mode === true;
++let bypass_hourly_base = null;
+ let daily_dirty = false;
+ let last_daily_day = date_key(time());
+ let last_daily_flush = time();
+@@ -596,7 +601,8 @@
+ 		wan_days: wan_days,
+ 		wan_hourly_day: wan_hourly_day,
+ 		wan_hourly: wan_hourly,
+-		known_clients: known_clients
++		known_clients: known_clients,
++		wan_client_mode: wan_client_mode
+ 	};
+ }
+ 
+@@ -1234,6 +1240,19 @@
+ 	cpu_percent = existing.cpu_percent ?? null;
+ }
+ 
++// Bypass (single-arm) mode has no real WAN interface: br-lan rx/tx mirror each
++// other. Switch whole-home hourly/daily accounting to per-client conntrack
++// direction sums and drop legacy mirrored hourly buckets once.
++if (init_wan_info.bypass && !wan_client_mode) {
++	wan_client_mode = true;
++	wan_hourly = empty_hourly();
++	wan_hourly_day = date_key(time());
++	wan_days = {};
++	bypass_hourly_base = null;
++	daily_dirty = true;
++	write_daily_ram(time());
++}
++
+ function write_history(now, mono, primary_name) {
+ 	let exported_devices = {};
+ 	for (let mac, item in devices) {
+@@ -1302,7 +1321,60 @@
+ 	let ctr = read_wan_device_counters(wan_info);
+ 	let cur_devs = ctr.list;
+ 
+-	if (length(cur_devs) && mono != null) {
++	if (wan_info.bypass) {
++		// Single-arm bypass: br-lan rx/tx mirror each other, so derive real
++		// download/upload rates from per-client conntrack direction accounting.
++		let sum_rx = 0, sum_tx = 0;
++		for (let mac, entry in devices) {
++			if (type(entry) != 'object')
++				continue;
++			if ((now - (entry.seen ?? 0)) > 120)
++				continue;
++			sum_rx += (+entry.rx || 0);
++			sum_tx += (+entry.tx || 0);
++		}
++		let rate_obj = { time: now, rx: sum_rx, tx: sum_tx };
++		let next_rates = {};
++		for (let w in wan_info.wans)
++			next_rates[w.name] = rate_obj;
++		wan_rates = next_rates;
++		prev_wan_counters = {};
++		if (ct_live_ready || length(wan_samples) > 0) {
++			wan_latest = rate_obj;
++			push(wan_samples, [now, sum_rx, sum_tx]);
++
++			// Accumulate whole-home hourly totals from the per-client daily ledger
++			let lt_now = localtime(now);
++			let cur_day = sprintf('%04d-%02d-%02d', lt_now.year, lt_now.mon, lt_now.mday);
++			if (wan_hourly_day != cur_day) {
++				wan_hourly_day = cur_day;
++				wan_hourly = empty_hourly();
++				bypass_hourly_base = null;
++			}
++			let day_bucket = (type(daily_days[cur_day]) == 'object') ? daily_days[cur_day] : {};
++			let day_rx = 0, day_tx = 0;
++			for (let mac, pair in day_bucket) {
++				if (type(pair) == 'array' && length(pair) >= 2) {
++					day_rx += (+pair[0] || 0);
++					day_tx += (+pair[1] || 0);
++				}
++			}
++			if (bypass_hourly_base == null)
++				bypass_hourly_base = [day_rx, day_tx];
++			let drx = day_rx - bypass_hourly_base[0];
++			let dtx = day_tx - bypass_hourly_base[1];
++			if (drx < 0) drx = 0;
++			if (dtx < 0) dtx = 0;
++			bypass_hourly_base = [day_rx, day_tx];
++			let hr = lt_now.hour ?? 0;
++			if (hr >= 0 && hr < 24 && (drx > 0 || dtx > 0)) {
++				wan_hourly[hr][0] += drx;
++				wan_hourly[hr][1] += dtx;
++				daily_dirty = true;
++			}
++			wan_days[cur_day] = [day_rx, day_tx];
++		}
++	} else if (length(cur_devs) && mono != null) {
+ 		let res = sample_wan_counters(prev_wan_counters, cur_devs, mono, interval);
+ 		prev_wan_counters = res.next_prev;
+ 
+@@ -1385,6 +1457,10 @@
+ 	if (mono != null) {
+ 		let ct_cnt = read_num('/proc/sys/net/netfilter/nf_conntrack_count') ?? 0;
+ 		let ct_gap = ct_cnt > 3000 ? 15 : (ct_cnt > 800 ? 12 : (ct_cnt > 300 ? 9 : CT_LIVE_INTERVAL));
++		// Bypass mode derives whole-home download/upload solely from conntrack
++		// direction deltas, so sample every collector tick to catch short bursts.
++		if (wan_info.bypass && ct_gap > interval)
++			ct_gap = interval;
+ 		ct_live_interval = ct_gap;
+ 		if ((mono - ct_last_poll_mono) >= ct_gap) {
+ 			if (!length(keys(lan_ip_to_mac)))

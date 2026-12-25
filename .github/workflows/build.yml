@@ -1,0 +1,156 @@
+name: Build patched MaoFan theme
+
+on:
+  schedule:
+    # Daily 03:17 UTC = 11:17 Beijing time
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild and republish even if version release already exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Resolve upstream version and check existing release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          VER="$(curl -fsSL --max-time 15 https://mao.fan/openwrt/theme/latest.json \
+            | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' | head -n 1 || true)"
+          if [ -z "$VER" ]; then
+            VER="$(curl -fsSL --max-time 15 https://api.github.com/repos/huladabang/luci-theme-maofan/releases/latest \
+              | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' | head -n 1 || true)"
+          fi
+          test -n "$VER" || { echo 'ERROR: cannot resolve upstream version'; exit 1; }
+          TAG="v${VER}-custom"
+          echo "upstream_version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists, nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Will build $TAG"
+          fi
+
+      - name: Download and verify upstream packages
+        if: steps.resolve.outputs.skip != 'true'
+        env:
+          VER: ${{ steps.resolve.outputs.upstream_version }}
+        run: |
+          set -eu
+          mkdir -p work
+          cd work
+          TAG="v${VER}"
+          PKGS="maofan-data_${VER}-r1_all.ipk luci-app-maofan_${VER}-r1_all.ipk luci-theme-maofan_${VER}-r1_all.ipk"
+          fetch() {
+            fname="$1"
+            urls="
+              https://mao.fan/openwrt/theme/releases/${TAG}/${fname}
+              https://github.com/huladabang/luci-theme-maofan/releases/download/${TAG}/${fname}
+              https://gh-proxy.com/https://github.com/huladabang/luci-theme-maofan/releases/download/${TAG}/${fname}
+            "
+            for u in $urls; do
+              rm -f "$fname"
+              if curl -fsSL --connect-timeout 5 --max-time 60 -o "$fname" "$u" && [ -s "$fname" ]; then
+                echo "downloaded $fname from $u"
+                return 0
+              fi
+            done
+            echo "ERROR: failed to download $fname"
+            return 1
+          }
+          fetch SHA256SUMS.txt
+          for p in $PKGS; do fetch "$p"; done
+          : > verify.sums
+          for p in $PKGS; do
+            grep "  ${p}\$" SHA256SUMS.txt | head -n 1 >> verify.sums
+          done
+          test "$(wc -l < verify.sums)" -eq 3 || { echo 'ERROR: SHA256SUMS incomplete'; exit 1; }
+          sha256sum -c verify.sums
+
+      - name: Extract packages and apply custom patches
+        if: steps.resolve.outputs.skip != 'true'
+        env:
+          VER: ${{ steps.resolve.outputs.upstream_version }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -eu
+          cd work
+          PKGS="maofan-data_${VER}-r1_all.ipk luci-app-maofan_${VER}-r1_all.ipk luci-theme-maofan_${VER}-r1_all.ipk"
+          rm -rf root
+          mkdir -p root
+          for p in $PKGS; do
+            mkdir -p "unpack_${p}"
+            tar -xzf "$p" -C "unpack_${p}"
+            test -f "unpack_${p}/data.tar.gz" || { echo "ERROR: $p missing data.tar.gz"; exit 1; }
+            tar -xzf "unpack_${p}/data.tar.gz" -C root
+          done
+          for p in "$GITHUB_WORKSPACE"/custom/patches/*.patch; do
+            echo "Applying $(basename "$p")"
+            patch -p1 --dry-run -d root < "$p"
+            patch -p1 -d root < "$p"
+          done
+          grep -q 'wan_client_mode' root/usr/share/maofan/collector.uc
+          grep -q 'bypass_uplink' root/usr/share/maofan/snapshot.uc
+          grep -q 'isBypass' root/www/luci-static/resources/maofan/dashboard.js
+          grep -q '按客户端统计的下载速率' root/www/luci-static/resources/maofan/core.js
+          node --check root/www/luci-static/resources/maofan/dashboard.js
+          node --check root/www/luci-static/resources/maofan/core.js
+          for s in root/etc/init.d/*; do sh -n "$s"; done
+          # Never overwrite user config or our upgraded wrapper
+          rm -f root/etc/config/maofan root/usr/libexec/maofan-upgrade.sh
+          python3 - "$VER" "$TAG" "$GITHUB_REPOSITORY" <<'PY'
+          import json, sys, datetime, pathlib
+          ver, tag, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          obj = {
+              "tag": tag,
+              "upstream_version": ver,
+              "source": "huladabang/luci-theme-maofan",
+              "build_repo": repo,
+              "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "custom": ["bypass-per-client-directional-traffic"]
+          }
+          p = pathlib.Path("root/usr/share/maofan/custom-build.json")
+          p.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+          (cd root && find . -type f -o -type l | sed 's:^\./::' | sort) > manifest.txt
+          cp manifest.txt root/manifest.txt
+          echo "Patched $(wc -l < manifest.txt) files successfully."
+
+      - name: Package and publish release
+        if: steps.resolve.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -eu
+          cd work
+          tar -czf maofan-custom.tar.gz -C root .
+          cp maofan-custom.tar.gz "maofan-custom-${TAG}.tar.gz"
+          sha256sum maofan-custom.tar.gz > maofan-custom.tar.gz.sha256
+          cp manifest.txt "manifest-${TAG}.txt"
+          cat > SHA256SUMS-custom.txt <<EOF
+          $(sha256sum maofan-custom.tar.gz)
+          $(sha256sum "maofan-custom-${TAG}.tar.gz")
+          EOF
+          gh release create "$TAG" \
+            maofan-custom.tar.gz \
+            maofan-custom.tar.gz.sha256 \
+            "maofan-custom-${TAG}.tar.gz" \
+            "manifest-${TAG}.txt" \
+            SHA256SUMS-custom.txt \
+            --title "MaoFan $TAG (bypass traffic patch)" \
+            --notes "Auto-built from huladabang/luci-theme-maofan upstream with custom bypass per-client download/upload traffic patches applied. Fixed asset name: maofan-custom.tar.gz"
